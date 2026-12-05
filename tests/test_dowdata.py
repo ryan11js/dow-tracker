@@ -1,76 +1,89 @@
-"""Offline checks for the Dow high/low math.  Run:  python -m pytest tests  (or python tests/test_dowdata.py)"""
+"""Offline checks for the Dow high/low math and the Excel export.
+Run:  python -m pytest tests  (or python tests/test_dowdata.py)"""
 import os
 import sys
+import tempfile
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), os.pardir)))
 
-from dowtracker.dowdata import FALLBACK_TICKERS, DataError, compute_days  # noqa: E402
+from dowtracker.dowdata import DataError, compute_days  # noqa: E402
 
-DATES = ["2026-11-20", "2026-11-21", "2026-11-24", "2026-11-25", "2026-11-26", "2026-11-27"]
+TICKERS = [
+    "AAPL", "AMGN", "AMZN", "AXP", "BA", "CAT", "CRM", "CSCO", "CVX", "DIS",
+    "GOOGL", "GS", "HD", "HON", "IBM", "JNJ", "JPM", "KO", "MCD", "MMM",
+    "MRK", "MSFT", "NKE", "NVDA", "PG", "SHW", "TRV", "UNH", "V", "WMT",
+]
+DATES = ["2026-11-20", "2026-11-23", "2026-11-24", "2026-11-25", "2026-11-27", "2026-11-30"]
 DIV = 0.16824816528350
 
 
-def payload(highs=100.0, lows=90.0, close=95.0, unadj=95.0, overrides=None):
-    overrides = overrides or {}
-    results = []
-    for t in FALLBACK_TICKERS:
-        item = {
-            "ticker": t,
-            "ohlc": {
-                "opens": [None] * len(DATES),
-                "highs": [highs] * len(DATES),
-                "lows": [lows] * len(DATES),
-                "close": [close] * len(DATES),
-            },
-            "prices_unadjusted": [unadj] * len(DATES),
-        }
-        item.update(overrides.get(t, {}))
-        results.append(item)
-    return {"results": results, "metadata": {"dates": DATES}}
+def make_csv(high=100.0, low=90.0, tickers=TICKERS, blank=None):
+    """FastTrack 'standard' layout: Ticker,Date,High,Low; `blank` = (ticker, date) with no prices."""
+    lines = ["Ticker,Date,High,Low"]
+    for t in tickers:
+        for d in DATES:
+            if blank == (t, d):
+                lines.append(f"{t},{d},,")
+            else:
+                lines.append(f"{t},{d},{high},{low}")
+    return "\n".join(lines) + "\n"
 
 
 def test_basic_math():
-    days = compute_days(payload(), FALLBACK_TICKERS, DIV)
+    days = compute_days(make_csv(), DIV)
     assert len(days) == 5
-    assert days[0].date == "2026-11-27"  # newest first
+    assert days[0].date == "2026-11-30"  # newest first
+    assert days[-1].date == "2026-11-23"
     assert abs(days[0].high - 30 * 100 / DIV) < 1e-6
     assert abs(days[0].low - 30 * 90 / DIV) < 1e-6
-    assert abs(days[0].range - 30 * 10 / DIV) < 1e-6
 
 
-def test_adjusted_ohlc_is_scaled_back():
-    # OHLC adjusted down 2% vs as-traded close -> highs/lows scaled up by 95/93.1
-    days = compute_days(payload(close=93.1, unadj=95.0), FALLBACK_TICKERS, DIV)
-    assert abs(days[0].sum_high - 30 * 100 * 95.0 / 93.1) < 1e-6
+def test_real_export_header_and_bom():
+    text = "﻿" + make_csv().replace("\n", "\r\n")
+    assert len(compute_days(text, DIV)) == 5
 
 
 def test_incomplete_day_skipped():
-    p = payload()
-    p["results"][3]["ohlc"]["highs"][-1] = None  # today's bar not in yet
-    days = compute_days(p, FALLBACK_TICKERS, DIV)
-    assert days[0].date == "2026-11-26"
+    days = compute_days(make_csv(blank=("AAPL", "2026-11-30")), DIV)
+    assert days[0].date == "2026-11-27"
     assert len(days) == 5
 
 
-def test_invalid_ticker_raises():
-    p = payload(overrides={"HON": {"error": {"code": "INVALID_TICKER", "message": "x"}}})
+def test_wrong_stock_count_raises():
     try:
-        compute_days(p, FALLBACK_TICKERS, DIV)
+        compute_days(make_csv(tickers=TICKERS[:-1]), DIV)
     except DataError as e:
-        assert "HON" in str(e)
+        assert "29" in str(e)
     else:
         raise AssertionError("expected DataError")
 
 
-def test_missing_ticker_raises():
-    p = payload()
-    p["results"] = p["results"][1:]
+def test_missing_columns_raises():
     try:
-        compute_days(p, FALLBACK_TICKERS, DIV)
+        compute_days("Ticker,Date,Close\nAAPL,2026-11-30,1\n", DIV)
     except DataError as e:
-        assert FALLBACK_TICKERS[0] in str(e)
+        assert "High" in str(e)
     else:
         raise AssertionError("expected DataError")
+
+
+def test_excel_export():
+    from openpyxl import load_workbook
+
+    from dowtracker.export import export_workbook
+
+    text = make_csv()
+    days = compute_days(text, DIV)
+    path = os.path.join(tempfile.mkdtemp(), "out.xlsx")
+    export_workbook(days, text, path)
+    wb = load_workbook(path)
+    assert wb.sheetnames == ["Dow High-Low", "FastTrack Data"]
+    hl = wb["Dow High-Low"]
+    assert [c.value for c in hl[1]] == ["Date", "Dow High", "Dow Low"]
+    assert abs(hl["B2"].value - 30 * 100 / DIV) < 1e-6
+    raw = wb["FastTrack Data"]
+    assert raw.max_row == 1 + 30 * len(DATES)
+    assert raw["A2"].value == "AAPL" and raw["C2"].value == 100.0
 
 
 if __name__ == "__main__":

@@ -1,56 +1,22 @@
-"""The full refresh: members -> FastTrack OHLC -> Dow highs/lows.
+"""The full refresh: run the FastTrack export -> Dow highs/lows.
 
 Runs in a background thread; never touches Settings directly (the UI thread
 applies the returned updates)."""
 from __future__ import annotations
 
-import datetime as dt
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 
-from . import dowdata
-from .fasttrack import FastTrackClient
+from . import dowdata, fasttrack
 
 
 @dataclass
 class RefreshResult:
     days: list
-    tickers: list
-    tickers_updated: bool
-    notes: list = field(default_factory=list)  # non-fatal issues (tooltip only)
+    csv_text: str
+    setup_id: str
 
 
-def members_are_stale(updated_iso: str | None, max_age_days: int = 7) -> bool:
-    if not updated_iso:
-        return True
-    try:
-        return (dt.date.today() - dt.date.fromisoformat(updated_iso)).days >= max_age_days
-    except ValueError:
-        return True
-
-
-def get_members(cached: list | None, cached_when: str | None, force: bool = False) -> tuple[list, bool, str | None]:
-    """Returns (tickers, freshly_downloaded, note)."""
-    if cached and len(cached) == 30 and not force and not members_are_stale(cached_when):
-        return list(cached), False, None
-    try:
-        return dowdata.fetch_constituents(), True, None
-    except dowdata.DataError as e:
-        fallback = list(cached) if cached and len(cached) == 30 else list(dowdata.FALLBACK_TICKERS)
-        return fallback, False, f"{e} Using the saved list."
-
-
-def refresh(
-    api_key: str,
-    cached_members: list | None,
-    members_when: str | None,
-    divisor: float,
-) -> RefreshResult:
-    notes: list[str] = []
-    tickers, updated, note = get_members(cached_members, members_when)
-    if note:
-        notes.append(note)
-
-    start, end = dowdata.request_window()
-    payload = FastTrackClient(api_key).get_ohlc(tickers, start, end)
-    days = dowdata.compute_days(payload, tickers, divisor)
-    return RefreshResult(days=days, tickers=tickers, tickers_updated=updated, notes=notes)
+def refresh(setup_id: str | None, divisor: float) -> RefreshResult:
+    setup_id, csv_text = fasttrack.download_dow_csv(setup_id)
+    days = dowdata.compute_days(csv_text, divisor)
+    return RefreshResult(days=days, csv_text=csv_text, setup_id=setup_id)

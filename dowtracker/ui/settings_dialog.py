@@ -1,18 +1,17 @@
-"""Settings: API key, save folder, Dow divisor, Dow member list."""
+"""Settings: Dow divisor, FastTrack account, Dow member list (read-only)."""
 from __future__ import annotations
 
 import datetime as dt
 
 from PyQt5.QtCore import Qt
 from PyQt5.QtWidgets import (
-    QDialog, QFileDialog, QFrame, QGridLayout, QHBoxLayout, QLabel, QLineEdit,
-    QPushButton, QVBoxLayout,
+    QDialog, QFrame, QGridLayout, QHBoxLayout, QLabel, QLineEdit, QPushButton, QVBoxLayout,
 )
 
+from .. import fasttrack
 from ..config import DEFAULT_DIVISOR, Settings
-from ..service import get_members
 from ..theme import LOW, MUTED
-from .setup_dialog import SetupDialog
+from .connect_dialog import ConnectDialog
 from .worker import Worker
 
 
@@ -25,7 +24,7 @@ def nice_date(iso: str | None) -> str:
 
 
 class SettingsDialog(QDialog):
-    def __init__(self, settings: Settings, parent=None) -> None:
+    def __init__(self, settings: Settings, tickers: list[str], parent=None) -> None:
         super().__init__(parent)
         self.settings = settings
         self._worker: Worker | None = None
@@ -67,39 +66,27 @@ class SettingsDialog(QDialog):
         self._update_divisor_note()
         row += 1
 
-        # --- Save folder
-        grid.addWidget(self._section("Save folder"), row, 0, Qt.AlignVCenter | Qt.AlignLeft)
-        self.folder_label = QLabel(settings.save_folder)
-        self.folder_label.setObjectName("Folder")
-        self.folder_label.setWordWrap(True)
-        grid.addWidget(self.folder_label, row, 1)
-        change_folder = QPushButton("Change…")
-        change_folder.clicked.connect(self._pick_folder)
-        grid.addWidget(change_folder, row, 2)
+        # --- FastTrack account
+        grid.addWidget(self._section("FastTrack"), row, 0, Qt.AlignVCenter | Qt.AlignLeft)
+        self.account_label = QLabel("Checking…")
+        self.account_label.setObjectName("Folder")
+        self.account_label.setWordWrap(True)
+        grid.addWidget(self.account_label, row, 1)
+        self.account_btn = QPushButton("Sign in again")
+        self.account_btn.setToolTip("Sign in to FastTrack again, for example with a different account.")
+        self.account_btn.clicked.connect(self._sign_in_again)
+        grid.addWidget(self.account_btn, row, 2)
         row += 1
 
-        # --- API key
-        grid.addWidget(self._section("FastTrack key"), row, 0, Qt.AlignVCenter | Qt.AlignLeft)
-        key = settings.api_key or ""
-        self.key_label = QLabel(("••••••••" + key[-4:]) if key else "Not set")
-        self.key_label.setObjectName("Folder")
-        grid.addWidget(self.key_label, row, 1)
-        change_key = QPushButton("Change…")
-        change_key.clicked.connect(self._change_key)
-        grid.addWidget(change_key, row, 2)
-        row += 1
-
-        # --- Dow members
+        # --- Dow members (from the last FastTrack export)
         grid.addWidget(self._section("Dow stocks"), row, 0, Qt.AlignTop | Qt.AlignLeft)
-        self.members_label = QLabel()
-        self.members_label.setObjectName("Folder")
-        self.members_label.setWordWrap(True)
-        grid.addWidget(self.members_label, row, 1)
-        self.members_btn = QPushButton("Update")
-        self.members_btn.setToolTip("Download the current list of 30 Dow stocks (from the SPDR Dow ETF holdings).")
-        self.members_btn.clicked.connect(self._update_members)
-        grid.addWidget(self.members_btn, row, 2, Qt.AlignTop)
-        self._show_members()
+        members = QLabel(
+            (", ".join(tickers) if tickers else "Shown after the first refresh.")
+            + "\n\nFastTrack keeps this list up to date (its \"Index-Dow Jones Industrials\" list)."
+        )
+        members.setObjectName("Folder")
+        members.setWordWrap(True)
+        grid.addWidget(members, row, 1, 1, 2)
 
         lay.addLayout(grid)
 
@@ -121,6 +108,8 @@ class SettingsDialog(QDialog):
             b.setCursor(Qt.PointingHandCursor)
             b.setAutoDefault(False)
         done.setDefault(True)
+
+        self._check_account()
 
     @staticmethod
     def _section(text: str) -> QLabel:
@@ -152,53 +141,42 @@ class SettingsDialog(QDialog):
         self.divisor_note.setStyleSheet(f"color: {MUTED};")
         self.divisor_note.setText(f"Last changed {nice_date(self.settings.divisor_updated)}")
 
-    # ---- folder / key
-    def _pick_folder(self) -> None:
-        folder = QFileDialog.getExistingDirectory(
-            self, "Choose where to save Excel files", self.settings.save_folder,
-            QFileDialog.ShowDirsOnly,
-        )
-        if folder:
-            self.settings.save_folder = folder
-            self.folder_label.setText(self.settings.save_folder)
-
-    def _change_key(self) -> None:
-        if SetupDialog(self.settings, self, first_run=False).exec_():
-            key = self.settings.api_key or ""
-            self.key_label.setText("••••••••" + key[-4:])
-
-    # ---- members
-    def _show_members(self) -> None:
-        members = self.settings.get("constituents") or []
-        when = self.settings.get("constituents_updated")
-        if members:
-            self.members_label.setText(
-                ", ".join(members) + f"\n\nUpdated {nice_date(when)}"
-            )
-        else:
-            self.members_label.setText("Downloaded automatically on the first refresh.")
-
-    def _update_members(self) -> None:
-        self.members_btn.setEnabled(False)
-        self.members_btn.setText("Updating…")
-        self._worker = Worker(get_members, None, None, True, parent=self)
-        self._worker.succeeded.connect(self._members_done)
-        self._worker.failed.connect(lambda e: self._members_done(None))
+    # ---- account
+    def _check_account(self) -> None:
+        if not fasttrack.find_cli():
+            self.account_label.setText("Not installed yet")
+            self.account_btn.setText("Set up…")
+            return
+        self.account_label.setText("Checking…")
+        self._worker = Worker(fasttrack.signed_in_account, parent=self)
+        self._worker.succeeded.connect(self._show_account)
+        self._worker.failed.connect(lambda e: self.account_label.setText(f"Couldn't check: {e}"))
         self._worker.start()
 
-    def _members_done(self, result) -> None:
-        self.members_btn.setEnabled(True)
-        self.members_btn.setText("Update")
-        if result and result[1]:
-            self.settings.set("constituents", result[0])
-            self.settings.set("constituents_updated", dt.date.today().isoformat())
-            self._show_members()
+    def _show_account(self, account: str | None) -> None:
+        if account:
+            self.account_label.setText(f"Signed in as {account}")
+            self.account_btn.setText("Sign in again")
         else:
-            self.members_label.setText(
-                self.members_label.text().split("\n\n")[0]
-                + "\n\nCouldn't download the list. Try again later."
-            )
+            self.account_label.setText("Not signed in")
+            self.account_btn.setText("Sign in…")
+
+    def _sign_in_again(self) -> None:
+        if self._worker and self._worker.isRunning():
+            self._worker.wait()
+        if fasttrack.find_cli() and self.account_btn.text() == "Sign in again":
+            try:
+                fasttrack.logout()
+            except fasttrack.FastTrackError:
+                pass
+        ConnectDialog(self).exec_()
+        self._check_account()
 
     def _done(self) -> None:
         if self._save_divisor():
             self.accept()
+
+    def done(self, result: int) -> None:
+        if self._worker and self._worker.isRunning():
+            self._worker.wait(5000)
+        super().done(result)

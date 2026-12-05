@@ -1,11 +1,10 @@
-"""Settings + API key storage in %APPDATA%\\HeritageCapital\\DowTracker.
+"""Settings in %APPDATA%\\HeritageCapital\\DowTracker.
 
-The API key is encrypted with Windows DPAPI (CryptProtectData), so the saved
-value can only be decrypted by the same Windows user on the same machine.
+Nothing secret is stored here: the FastTrack sign-in is kept by the FastTrack
+CLI itself (in the Windows credential store).
 """
 from __future__ import annotations
 
-import base64
 import ctypes
 import ctypes.wintypes
 import json
@@ -51,42 +50,6 @@ def resource_path(*parts: str) -> str:
     return os.path.join(base, *parts)
 
 
-# ---------------------------------------------------------------- DPAPI
-class _Blob(ctypes.Structure):
-    _fields_ = [("cbData", ctypes.wintypes.DWORD), ("pbData", ctypes.POINTER(ctypes.c_char))]
-
-
-def _to_blob(data: bytes) -> _Blob:
-    buf = ctypes.create_string_buffer(data, len(data))
-    return _Blob(len(data), ctypes.cast(buf, ctypes.POINTER(ctypes.c_char)))
-
-
-def _from_blob(blob: _Blob) -> bytes:
-    out = ctypes.string_at(blob.pbData, blob.cbData)
-    ctypes.windll.kernel32.LocalFree(blob.pbData)
-    return out
-
-
-def protect(text: str) -> str:
-    src = _to_blob(text.encode("utf-8"))
-    dst = _Blob()
-    if not ctypes.windll.crypt32.CryptProtectData(
-        ctypes.byref(src), "DowTracker", None, None, None, 0x01, ctypes.byref(dst)
-    ):
-        raise OSError("Could not encrypt the API key.")
-    return base64.b64encode(_from_blob(dst)).decode("ascii")
-
-
-def unprotect(token: str) -> str:
-    src = _to_blob(base64.b64decode(token))
-    dst = _Blob()
-    if not ctypes.windll.crypt32.CryptUnprotectData(
-        ctypes.byref(src), None, None, None, None, 0x01, ctypes.byref(dst)
-    ):
-        raise OSError("Could not decrypt the API key.")
-    return _from_blob(dst).decode("utf-8")
-
-
 # ---------------------------------------------------------------- settings
 def _read_json(path: str) -> dict:
     try:
@@ -118,22 +81,16 @@ class Settings:
         self._data[key] = value
         self.save()
 
-    # api key
+    # FastTrack saved export ("setup") this app runs
     @property
-    def api_key(self) -> str | None:
-        enc = self._data.get("api_key_enc")
-        if not enc:
-            return None
-        try:
-            return unprotect(enc)
-        except Exception:
-            return None
+    def setup_id(self) -> str | None:
+        return self._data.get("setup_id")
 
-    @api_key.setter
-    def api_key(self, value: str) -> None:
-        self.set("api_key_enc", protect(value.strip()))
+    @setup_id.setter
+    def setup_id(self, value: str) -> None:
+        self.set("setup_id", value)
 
-    # save folder
+    # folder the Save dialog opens in (the last one used)
     @property
     def save_folder(self) -> str:
         return self._data.get("save_folder") or desktop_path()

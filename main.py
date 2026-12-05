@@ -9,7 +9,6 @@ from PyQt5.QtWidgets import QApplication
 from dowtracker import APP_NAME, theme
 from dowtracker.config import Settings, resource_path
 from dowtracker.ui.main_window import MainWindow
-from dowtracker.ui.setup_dialog import SetupDialog
 
 
 def main() -> int:
@@ -30,15 +29,12 @@ def main() -> int:
     app.setFont(font)
 
     settings = Settings()
-    if not settings.api_key:
-        if not SetupDialog(settings).exec_():
-            return 0
-
     win = MainWindow(settings)
     win.center_on_screen()
     win.show()
-    if win.needs_refresh():
-        QTimer.singleShot(300, win.start_refresh)
+    # Each FastTrack run is tiny (a few KB of the monthly allowance), so always
+    # get fresh numbers on open. Installing/signing in is handled from there.
+    QTimer.singleShot(300, win.start_refresh)
     return app.exec_()
 
 

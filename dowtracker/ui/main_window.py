@@ -3,25 +3,24 @@ from __future__ import annotations
 
 import datetime as dt
 import os
-import tempfile
 
-from PyQt5.QtCore import QSize, Qt
+from PyQt5.QtCore import Qt
 from PyQt5.QtGui import QColor, QFont, QIcon, QPixmap
 from PyQt5.QtWidgets import (
     QAbstractItemView, QApplication, QFileDialog, QFrame, QHBoxLayout, QHeaderView,
-    QLabel, QMessageBox, QPushButton, QStyle, QTableWidget, QTableWidgetItem,
+    QLabel, QMessageBox, QPushButton, QTableWidget, QTableWidgetItem,
     QVBoxLayout, QWidget,
 )
 
 from .. import APP_NAME
-from ..config import Settings, load_cache, resource_path, save_cache
+from ..config import Settings, desktop_path, load_cache, resource_path, save_cache
 from ..dowdata import DataError, DayResult
-from ..export import export_workbook
-from ..fasttrack import AuthError, FastTrackError
+from ..export import default_filename, export_workbook
+from ..fasttrack import FastTrackError, NotInstalled, NotSignedIn, find_cli
 from ..service import refresh
 from ..theme import HIGH, LOW, MUTED, TEXT, add_drop_shadow
+from .connect_dialog import ConnectDialog
 from .settings_dialog import SettingsDialog
-from .setup_dialog import SetupDialog
 from .worker import Worker
 
 ROW_H = 54
@@ -32,8 +31,10 @@ class MainWindow(QWidget):
         super().__init__()
         self.settings = settings
         self.days: list[DayResult] = []
+        self.csv_text: str = ""
         self.fetched_at: str | None = None
         self._worker: Worker | None = None
+        self._retried = False
 
         self.setObjectName("Root")
         self.setWindowTitle(APP_NAME)
@@ -111,31 +112,16 @@ class MainWindow(QWidget):
         self.refresh_btn = QPushButton("Refresh")
         self.refresh_btn.setObjectName("Primary")
         self.refresh_btn.setMinimumHeight(52)
-        self.refresh_btn.setToolTip("Gets the latest prices from FastTrack.\n"
-                                    "Each refresh uses about 90 FastTrack credits.")
-        self.refresh_btn.clicked.connect(self.start_refresh)
+        self.refresh_btn.setToolTip("Gets the latest prices from FastTrack.")
+        self.refresh_btn.clicked.connect(lambda: self.start_refresh())
         lay.addWidget(self.refresh_btn)
 
-        # save row
-        save_row = QHBoxLayout()
-        save_row.setSpacing(10)
-        self.save_btn = QPushButton("Save to Excel")
+        self.save_btn = QPushButton("Save to Excel…")
+        self.save_btn.setMinimumHeight(44)
+        self.save_btn.setToolTip("Choose where to save an Excel file with these numbers\n"
+                                 "and the FastTrack data they came from.")
         self.save_btn.clicked.connect(self._save_excel)
-        save_row.addWidget(self.save_btn)
-
-        folder_icon = QLabel()
-        folder_icon.setPixmap(self.style().standardIcon(QStyle.SP_DirIcon).pixmap(QSize(18, 18)))
-        save_row.addSpacing(6)
-        save_row.addWidget(folder_icon)
-        self.folder_label = QLabel()
-        self.folder_label.setObjectName("Folder")
-        save_row.addWidget(self.folder_label, 1)
-        change = QPushButton("Change…")
-        change.setObjectName("Ghost")
-        change.setToolTip("Choose where Excel files are saved.")
-        change.clicked.connect(self._pick_folder)
-        save_row.addWidget(change)
-        lay.addLayout(save_row)
+        lay.addWidget(self.save_btn)
 
         # footer: Heritage Capital mark
         foot = QHBoxLayout()
@@ -151,7 +137,6 @@ class MainWindow(QWidget):
         for b in self.findChildren(QPushButton):
             b.setCursor(Qt.PointingHandCursor)
 
-        self._update_folder_label()
         self._render()
 
     # ------------------------------------------------------------ data
@@ -161,18 +146,19 @@ class MainWindow(QWidget):
             self.days = [DayResult.from_dict(d) for d in cache.get("days", [])]
         except TypeError:
             self.days = []
+        self.csv_text = cache.get("csv_text") or ""
+        if not self.csv_text:
+            self.days = []  # saved by the old API version: nothing to put in Excel
         self.fetched_at = cache.get("fetched_at")
         self._apply_divisor()
         self._render()
 
-    def needs_refresh(self) -> bool:
-        """Auto-refresh on open at most once per day (each refresh costs credits)."""
-        if not self.days or not self.fetched_at:
-            return True
-        try:
-            return dt.datetime.fromisoformat(self.fetched_at).date() < dt.date.today()
-        except ValueError:
-            return True
+    def _save_cache(self) -> None:
+        save_cache({
+            "fetched_at": self.fetched_at,
+            "days": [d.to_dict() for d in self.days],
+            "csv_text": self.csv_text,
+        })
 
     def _apply_divisor(self) -> None:
         """Re-divide saved sums when the divisor in Settings changes (no API call)."""
@@ -183,21 +169,19 @@ class MainWindow(QWidget):
                 d.high = d.sum_high / divisor
                 d.low = d.sum_low / divisor
 
-    def start_refresh(self) -> None:
+    def start_refresh(self, retried: bool = False) -> None:
+        """Run the FastTrack export. If FastTrack isn't installed or signed in yet,
+        walk through that first, then try once more."""
         if self._worker and self._worker.isRunning():
             return
-        key = self.settings.api_key
-        if not key:
-            if not SetupDialog(self.settings, self).exec_():
+        if not find_cli():
+            if not ConnectDialog(self).exec_():
                 return
-            key = self.settings.api_key
+        self._retried = retried
         self.refresh_btn.setEnabled(False)
-        self.refresh_btn.setText("Updating…")
-        self._worker = Worker(
-            refresh, key,
-            self.settings.get("constituents"), self.settings.get("constituents_updated"),
-            self.settings.divisor, parent=self,
-        )
+        self.refresh_btn.setText("Getting the latest numbers…")
+        self.empty.setText("Getting the latest numbers from FastTrack…")
+        self._worker = Worker(refresh, self.settings.setup_id, self.settings.divisor, parent=self)
         self._worker.succeeded.connect(self._refresh_done)
         self._worker.failed.connect(self._refresh_failed)
         self._worker.start()
@@ -205,24 +189,25 @@ class MainWindow(QWidget):
     def _end_busy(self) -> None:
         self.refresh_btn.setEnabled(True)
         self.refresh_btn.setText("Refresh")
+        self.empty.setText("Click Refresh to load the latest numbers.")
 
     def _refresh_done(self, result) -> None:
         self._end_busy()
-        if result.tickers_updated:
-            self.settings.set("constituents", result.tickers)
-            self.settings.set("constituents_updated", dt.date.today().isoformat())
+        if result.setup_id != self.settings.setup_id:
+            self.settings.setup_id = result.setup_id
         self.days = result.days
+        self.csv_text = result.csv_text
         self.fetched_at = dt.datetime.now().isoformat(timespec="seconds")
-        save_cache({"fetched_at": self.fetched_at, "days": [d.to_dict() for d in self.days]})
+        self._save_cache()
         self._render()
-        self.subtitle.setToolTip("\n".join(result.notes))
 
     def _refresh_failed(self, err: Exception) -> None:
         self._end_busy()
-        if isinstance(err, AuthError):
-            QMessageBox.warning(self, "API key", f"{err}\n\nPlease enter the key again.")
-            if SetupDialog(self.settings, self, first_run=False).exec_():
-                self.start_refresh()
+        if isinstance(err, (NotInstalled, NotSignedIn)) and not self._retried:
+            reason = ("FastTrack needs you to sign in." if isinstance(err, NotSignedIn)
+                      else "FastTrack isn't set up on this computer yet.")
+            if ConnectDialog(self, reason=reason).exec_():
+                self.start_refresh(retried=True)
         elif isinstance(err, (FastTrackError, DataError)):
             QMessageBox.warning(self, "Couldn't refresh", str(err))
         else:
@@ -268,38 +253,25 @@ class MainWindow(QWidget):
                 item.setToolTip(tip)
                 self.table.setItem(r, c, item)
 
-    def _update_folder_label(self) -> None:
-        path = self.settings.save_folder
-        metrics = self.folder_label.fontMetrics()
-        self.folder_label.setText(metrics.elidedText(path, Qt.ElideMiddle, 380))
-        self.folder_label.setToolTip(path)
-
     # ------------------------------------------------------------ actions
-    def _pick_folder(self) -> bool:
-        folder = QFileDialog.getExistingDirectory(
-            self, "Choose where to save Excel files", self.settings.save_folder,
-            QFileDialog.ShowDirsOnly,
-        )
-        if folder:
-            self.settings.save_folder = folder
-            self._update_folder_label()
-            return True
-        return False
-
     def _save_excel(self) -> None:
         if not self.days:
             return
         folder = self.settings.save_folder
-        if not _writable(folder):
-            QMessageBox.information(
-                self, "Choose a folder",
-                "The save folder isn't available right now.\nPlease choose where to save the file.",
-            )
-            if not self._pick_folder():
-                return
-            folder = self.settings.save_folder
+        if not os.path.isdir(folder):
+            folder = desktop_path()
+        path, _ = QFileDialog.getSaveFileName(
+            self, "Save to Excel", os.path.join(folder, default_filename(self.days)),
+            "Excel workbook (*.xlsx)",
+        )
+        if not path:
+            return
+        if not path.lower().endswith(".xlsx"):
+            path += ".xlsx"
+        path = os.path.normpath(path)
+        self.settings.save_folder = os.path.dirname(path)
         try:
-            path = export_workbook(self.days, folder)
+            export_workbook(self.days, self.csv_text, path)
         except PermissionError:
             QMessageBox.warning(self, "Couldn't save",
                                 "The file is open in Excel. Close it and try again.")
@@ -318,11 +290,11 @@ class MainWindow(QWidget):
             os.startfile(path)
 
     def _open_settings(self) -> None:
-        SettingsDialog(self.settings, self).exec_()
-        self._update_folder_label()
+        tickers = sorted(self.days[0].stocks) if self.days else []
+        SettingsDialog(self.settings, tickers, self).exec_()
         self._apply_divisor()
         if self.days:
-            save_cache({"fetched_at": self.fetched_at, "days": [d.to_dict() for d in self.days]})
+            self._save_cache()
         self._render()
 
     # ------------------------------------------------------------ window
@@ -334,14 +306,3 @@ class MainWindow(QWidget):
         self.resize(760, 640)
         self.move(geo.center() - self.rect().center())
 
-
-def _writable(folder: str) -> bool:
-    if not folder or not os.path.isdir(folder):
-        return False
-    try:
-        fd, probe = tempfile.mkstemp(dir=folder, prefix=".dowtracker_")
-        os.close(fd)
-        os.remove(probe)
-        return True
-    except OSError:
-        return False

@@ -7,30 +7,50 @@ Dow High = (sum of the 30 Dow stocks' daily highs) ÷ Dow divisor
 Dow Low  = (sum of the 30 Dow stocks' daily lows)  ÷ Dow divisor
 ```
 
-Prices come from the FastTrack API.
+Prices come from the **FastTrack CLI**, which is included with a regular FastTrack
+account (no separate API plan or key).
 
-## FastTrack API setup (one time)
+## First run
 
-1. Go to https://app.fasttrack.net/signupapi.html and sign up, or sign in with an existing FastTrack login. API access is billed separately from the regular FastTrack app subscription.
-2. Pick an API plan.
-   - Each Refresh costs about **90 credits**: 30 stocks × 3, because high/low data is billed as "advanced" data.
-   - The **Free** plan has 2,000 credits a month, about 22 refreshes.
-   - If it's used every trading day, choose **Starter**.
-3. Open the Automation Dashboard at https://app.fasttrack.net/myapi.html, create an API key, and copy it.
-4. Open DowTracker, paste the key, and click **Save**. The app checks the key right away.
+The app walks through this by itself:
 
-The key is stored encrypted (Windows DPAPI) in `%APPDATA%\HeritageCapital\DowTracker\settings.json`. Only the same Windows user on the same PC can decrypt it.
+1. If FastTrack isn't installed, click **Install FastTrack**. The app downloads FastTrack's
+   installer, checks it is signed by Investors FastTrack, and installs it for the current
+   Windows user (no admin needed).
+2. Click **Open FastTrack sign-in**, sign in on the web page, check that it shows the same
+   code as the app, and approve. The sign-in is saved by FastTrack for this Windows user.
+
+## How it gets the data
+
+The app runs a saved FastTrack export ("setup") named
+**DowTracker - Dow high and low, last 5 trading days**:
+
+- Source: FastTrack's `Index-Dow Jones Industrials` family (FastTrack keeps the 30 members current)
+- Data: daily High and Low, last 5 trading days, `Ticker,Date,High,Low` CSV
+
+If the setup is missing (first run, or deleted on the website) the app creates it again.
+Each refresh is the same as:
+
+```
+fasttrack run <setup id> --out <file> --force
+```
+
+A run is about 4 KB of the 200 MB monthly download allowance, so the app refreshes every
+time it opens.
 
 ## Using it
 
-- On open, the app shows the last results. It refreshes on its own at most once per day.
 - **Refresh** gets new numbers.
-- **Save to Excel** writes `Dow High-Low YYYY-MM-DD.xlsx` to the folder shown next to it. Click **Change…** to pick a different folder, such as a non-OneDrive one.
+- **Save to Excel…** asks where to save the file. The workbook has two sheets:
+  - **Dow High-Low**: date, Dow High, Dow Low
+  - **FastTrack Data**: the CSV from the FastTrack export, unchanged
 - **⚙ Settings** has:
-  - **Dow divisor**: enter the new value when S&P changes it, usually once or twice a year. Saved numbers are recalculated immediately, with no new download.
-  - Save folder.
-  - FastTrack API key.
-  - **Dow stocks**: the list updates weekly from the SPDR Dow ETF (DIA) holdings file. Click Update to update it now.
+  - **Dow divisor**: enter the new value when S&P changes it (usually once or twice a year).
+    Saved numbers are recalculated immediately.
+  - **FastTrack**: which account is signed in, and **Sign in again**.
+  - **Dow stocks**: the 30 stocks in the last export.
+
+Settings are in `%APPDATA%\HeritageCapital\DowTracker\settings.json`.
 
 ## Development
 
@@ -38,7 +58,9 @@ The key is stored encrypted (Windows DPAPI) in `%APPDATA%\HeritageCapital\DowTra
 python -m venv .venv
 .venv\Scripts\pip install -r requirements.txt
 .venv\Scripts\python main.py                 # run
-.venv\Scripts\python tests\test_dowdata.py   # math checks
+.venv\Scripts\python tests\test_dowdata.py   # math + Excel checks
 .venv\Scripts\python tools\make_assets.py    # rebuild logos/icons
 .venv\Scripts\pyinstaller DowTracker.spec    # -> dist\DowTracker.exe
 ```
+
+Useful FastTrack commands: `fasttrack auth status`, `fasttrack setups`, `fasttrack doctor`.

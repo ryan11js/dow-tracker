@@ -1,77 +1,84 @@
-"""Excel export (openpyxl)."""
+"""Excel export (openpyxl).
+
+Sheet 1 "Dow High-Low": the Dow high and low for each day.
+Sheet 2 "FastTrack Data": the CSV the FastTrack export made, unchanged.
+"""
 from __future__ import annotations
 
 import datetime as dt
-import os
 
 from openpyxl import Workbook
 from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 from openpyxl.utils import get_column_letter
 
-from .dowdata import DayResult
+from .dowdata import DayResult, parse_date, read_csv
 
 HEADER_FILL = PatternFill("solid", fgColor="1F2A44")
 HEADER_FONT = Font(bold=True, color="FFFFFF")
-BOLD = Font(bold=True)
+NOTE_FONT = Font(italic=True, color="808080")
 THIN = Border(bottom=Side(style="thin", color="BFBFBF"))
 NUM = "#,##0.00"
+DATE_FMT = "ddd mm/dd/yyyy"
 
 
-def export_workbook(days: list[DayResult], folder: str) -> str:
-    """Write the workbook into `folder` and return the full path."""
+def default_filename(days: list[DayResult]) -> str:
+    newest = days[0].date if days else dt.date.today().isoformat()
+    return f"Dow High-Low {newest}.xlsx"
+
+
+def export_workbook(days: list[DayResult], csv_text: str, path: str) -> str:
     wb = Workbook()
 
-    # ---- Summary
+    # ---- Dow High-Low
     ws = wb.active
-    ws.title = "Summary"
-    headers = ["Date", "Dow High", "Dow Low", "Range", "Divisor"]
-    ws.append(headers)
+    ws.title = "Dow High-Low"
+    ws.append(["Date", "Dow High", "Dow Low"])
     for d in days:
-        ws.append([dt.date.fromisoformat(d.date), d.high, d.low, d.range, d.divisor])
-    _style_header(ws, len(headers))
-    for row in ws.iter_rows(min_row=2):
-        row[0].number_format = "ddd mm/dd/yyyy"
-        for c in row[1:4]:
-            c.number_format = NUM
-        row[4].number_format = "0.00000000000000"
-    _widths(ws, [18, 14, 14, 12, 20])
+        ws.append([dt.date.fromisoformat(d.date), d.high, d.low])
+    _style_header(ws, 3)
+    for row in ws.iter_rows(min_row=2, max_row=len(days) + 1):
+        row[0].number_format = DATE_FMT
+        row[1].number_format = NUM
+        row[2].number_format = NUM
+    if days:
+        note = ws.cell(row=len(days) + 3, column=1,
+                       value=f"Sum of the 30 Dow stocks' highs (or lows) ÷ Dow divisor {days[0].divisor!r}")
+        note.font = NOTE_FONT
+    _widths(ws, [18, 14, 14])
     ws.freeze_panes = "A2"
 
-    # ---- Stock detail: one High/Low column pair per day (oldest -> newest)
-    ds = wb.create_sheet("Stock Detail")
-    ordered = sorted(days, key=lambda d: d.date)
-    ds.cell(row=1, column=1, value="Ticker")
-    for j, d in enumerate(ordered):
-        col = 2 + j * 2
-        label = dt.date.fromisoformat(d.date).strftime("%a %m/%d")
-        ds.cell(row=1, column=col, value=f"{label} High")
-        ds.cell(row=1, column=col + 1, value=f"{label} Low")
-    _style_header(ds, 1 + 2 * len(ordered))
+    # ---- FastTrack Data (as exported)
+    raw = wb.create_sheet("FastTrack Data")
+    header, rows = read_csv(csv_text)
+    raw.append(header)
+    names = [h.strip().lower() for h in header]
+    for r in rows:
+        raw.append([_typed(name, value) for name, value in zip(names, r)])
+    _style_header(raw, len(header))
+    for row in raw.iter_rows(min_row=2):
+        for cell in row:
+            if isinstance(cell.value, dt.date):
+                cell.number_format = "mm/dd/yyyy"
+            elif isinstance(cell.value, float):
+                cell.number_format = "#,##0.00##"
+    _widths(raw, [12] * len(header))
+    raw.freeze_panes = "A2"
+    raw.auto_filter.ref = raw.dimensions
 
-    tickers = sorted({t for d in ordered for t in d.stocks})
-    for i, t in enumerate(tickers, start=2):
-        ds.cell(row=i, column=1, value=t)
-        for j, d in enumerate(ordered):
-            h, l = d.stocks.get(t, [None, None])
-            ds.cell(row=i, column=2 + j * 2, value=h).number_format = NUM
-            ds.cell(row=i, column=3 + j * 2, value=l).number_format = NUM
-
-    r = len(tickers) + 2
-    for label, attr_h, attr_l in (("Sum", "sum_high", "sum_low"), ("÷ Divisor", "high", "low")):
-        ds.cell(row=r, column=1, value=label).font = BOLD
-        for j, d in enumerate(ordered):
-            for k, attr in enumerate((attr_h, attr_l)):
-                c = ds.cell(row=r, column=2 + j * 2 + k, value=getattr(d, attr))
-                c.number_format = NUM
-                c.font = BOLD
-        r += 1
-    _widths(ds, [10] + [15] * (2 * len(ordered)))
-    ds.freeze_panes = "B2"
-
-    newest = days[0].date if days else dt.date.today().isoformat()
-    path = os.path.join(folder, f"Dow High-Low {newest}.xlsx")
     wb.save(path)
     return path
+
+
+def _typed(name: str, value: str):
+    """Numbers as numbers and dates as dates, so Excel can sort and add them."""
+    v = value.strip()
+    if name == "date":
+        iso = parse_date(v)
+        return dt.date.fromisoformat(iso) if iso else v
+    try:
+        return float(v.replace(",", ""))
+    except ValueError:
+        return v
 
 
 def _style_header(ws, ncols: int) -> None:
